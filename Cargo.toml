@@ -14,6 +14,17 @@ categories = ["network-programming"]
 
 [dev-dependencies]
 mio = { version = "1.2", features = ["net", "os-poll"] }
+# Only to compare with, in benches/smoltcp.rs.
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "segmentation-offload",
+    "socket-tcp",
+    "socket-tcp-cubic",
+    "socket-udp",
+] }
 
 # The simulated links in the tests move hundreds of megabytes.
 [profile.dev]
@@ -21,4 +32,8 @@ opt-level = 1
 
 [[bench]]
 name = "stack"
+harness = false
+
+[[bench]]
+name = "smoltcp"
 harness = false

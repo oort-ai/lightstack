@@ -75,15 +75,44 @@ packet; multicast, ECN and urgent data. IP options are accepted, but ignored.
 ## Speed
 
 `cargo bench` moves data between two stacks in one thread, without a device. So each
-number has the cost of both sides. On a virtual machine in the cloud:
+number has the cost of both sides. The same is measured with
+[smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.14:
 
-| | |
-|---|---|
-| TCP, MTU 1500 | 12 Gbit/s |
-| TCP, MTU 15000 | 22 Gbit/s |
-| TCP, MTU 1500, with GSO | 25 Gbit/s |
-| Request and answer of 100 bytes | 1.2 µs |
-| Connections, opened and closed | 280 000 /s |
+| | lightstack | smoltcp |
+|---|---:|---:|
+| TCP, MTU 1500 | 17.9 Gbit/s | **28.3 Gbit/s** |
+| TCP, MTU 15000 | 29.7 Gbit/s | **45.4 Gbit/s** |
+| TCP, MTU 15000, without checksums | 34.0 Gbit/s | **54.5 Gbit/s** |
+| TCP, MTU 1500, with GSO | 31.1 Gbit/s | **44.1 Gbit/s** |
+| Request and answer of 100 bytes | 1.27 µs | **0.73 µs** |
+| 100 bytes on one of 100 connections | **0.84 µs** | 7.8 µs |
+| 100 bytes on one of 8000 connections | **1.59 µs** | 696 µs |
+| Connections, opened and closed | 264 000 /s | **533 000 /s** |
+| Datagrams of 1400 bytes | 2.9 million/s | **3.6 million/s** |
+
+Higher is better, except for times. These are medians of three runs on a virtual machine
+in the cloud (Intel Xeon, 2.1 GHz). Other machines have other numbers.
+
+**smoltcp is faster with few connections**, by 1.4 to 1.7 times for TCP data. It writes a
+packet only when the device takes it, while lightstack queues packets, keeps a record of
+each segment in flight, and accounts for all memory. **lightstack is faster with many
+connections**: smoltcp looks at each of its sockets every time it is polled, and
+lightstack only at those that have something to do.
+
+What to know about the comparison:
+
+- Both use CUBIC, buffers of up to 1 MiB, delayed acknowledgements, a queue of 16
+  packets, and checksums that are computed, but not verified for TCP and UDP. With the
+  default queue of 1024 packets, lightstack is up to a quarter slower, since fewer packets stay
+  in the caches. With a queue of a single packet, smoltcp is faster for large packets and
+  slower for small ones.
+- smoltcp has buffers of a fixed size: 1 MiB for bulk data, but 4 KiB with 100 and 8000
+  connections. Those of lightstack grow when they are needed.
+- smoltcp opens and closes the same two sockets again and again, and lightstack makes new
+  connections. smoltcp has a UDP socket, and lightstack forwards datagrams without one.
+- There are no losses here. How the two recover from them is not compared, and neither are
+  BBR and RACK-TLP, which smoltcp does not have. With these, lightstack moves 15.6 Gbit/s
+  at an MTU of 1500.
 
 ## Tests
 

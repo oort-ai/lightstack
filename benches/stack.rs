@@ -4,9 +4,12 @@
 //! cargo bench
 //! ```
 
+mod common;
+
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use common::{period, rate};
 use lightstack::congestion::CongestionControl;
 use lightstack::{Accept, Config, Endpoint, Event, LossRecovery, Reject, Stack, TcpHandle};
 
@@ -68,21 +71,6 @@ fn deliver(now: Instant, from: &mut Stack, to: &mut Stack) -> bool {
     any
 }
 
-/// Repeats something for a while, and returns how often per second it happened.
-fn rate(time: Duration, mut f: impl FnMut() -> u64) -> f64 {
-    // The first times are for caches and windows to grow.
-    let mut start = Instant::now();
-    while start.elapsed() < time / 4 {
-        f();
-    }
-    start = Instant::now();
-    let mut count = 0;
-    while start.elapsed() < time {
-        count += f();
-    }
-    count as f64 / start.elapsed().as_secs_f64()
-}
-
 fn bulk(time: Duration, name: &str, config: Config) {
     let mut pair = Pair::new(config);
     pair.server.listen(80, Accept::Immediate).unwrap();
@@ -124,7 +112,7 @@ fn round_trips(time: Duration) {
     println!("{:<44} {:>8.2} µs", "request and answer of 100 bytes", 1e6 / count);
 }
 
-fn connections(time: Duration) {
+fn open_and_close(time: Duration) {
     let config = Config { time_wait: Duration::from_millis(1), ..Config::default() };
     let mut pair = Pair::new(config);
     pair.server.listen(80, Accept::Immediate).unwrap();
@@ -140,20 +128,20 @@ fn connections(time: Duration) {
 }
 
 /// One packet of one of many connections, with the others idle.
-fn many(time: Duration) {
+fn many(time: Duration, connections: usize) {
     let mut pair = Pair::new(Config::default());
     pair.server.listen(80, Accept::Immediate).unwrap();
-    let handles: Vec<_> = (0..8000).map(|_| pair.connect()).collect();
+    let handles: Vec<_> = (0..connections).map(|_| pair.connect()).collect();
     let (mut buf, mut i) = ([0; 100], 0);
     let count = rate(time, || {
-        i = (i + 4001) % handles.len();
+        i = (i + connections / 2 + 1) % connections;
         let (client, server) = handles[i];
         pair.client.tcp(pair.now, client).unwrap().send(&[1; 100]).unwrap();
         pair.settle();
         black_box(pair.server.tcp(pair.now, server).unwrap().recv(&mut buf).unwrap());
         1
     });
-    println!("{:<44} {:>8.2} µs", "100 bytes on one of 8000 connections", 1e6 / count);
+    println!("{:<44} {:>8.2} µs", format!("100 bytes on one of {connections} connections"), 1e6 / count);
 }
 
 fn rejections(time: Duration) {
@@ -188,11 +176,10 @@ fn datagrams(time: Duration) {
 }
 
 fn main() {
-    // As a test, this only shows that it works.
-    let short = !std::env::args().any(|arg| arg == "--bench");
-    let time = Duration::from_millis(if short { 5 } else { 1000 });
+    let (time, connections) = period();
     // The checksums are computed, but the other side does not verify them.
-    let config = |mtu| Config { mtu, max_receive_buffer: 1 << 20, ..Config::default() };
+    // A short queue keeps the packets in the caches, as in `smoltcp.rs`.
+    let config = |mtu| Config { mtu, queue_packets: 16, max_receive_buffer: 1 << 20, ..Config::default() };
     bulk(time, "TCP, MTU 1500", config(1500));
     bulk(time, "TCP, MTU 15000", config(15_000));
     let without = Config { transport_checksums: false, ..config(15_000) };
@@ -201,8 +188,8 @@ fn main() {
     let tunnel = Config { congestion_control: CongestionControl::Bbr, ..config(1500) };
     bulk(time, "TCP, MTU 1500, BBR and RACK-TLP", Config { loss_recovery: LossRecovery::RackTlp, ..tunnel });
     round_trips(time);
-    many(time);
-    connections(time);
+    connections.into_iter().for_each(|n| many(time, n));
+    open_and_close(time);
     rejections(time);
     datagrams(time);
 }

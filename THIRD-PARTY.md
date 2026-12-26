@@ -11,4 +11,5 @@ Whoever distributes a binary with this crate has to pass on that notice as well.
 | BBR version 3 | GPL-2.0 OR BSD-3-Clause, used under BSD-3-Clause | [google/bbr](https://github.com/google/bbr/blob/674859761ded9f32690c7bdaf22ef585531452ed/net/ipv4/tcp_bbr3.c), `net/ipv4/tcp_bbr3.c` |
 
 The crate has no dependencies. The tests and the example use
-[mio](https://github.com/tokio-rs/mio) (MIT).
+[mio](https://github.com/tokio-rs/mio) (MIT), and a benchmark compares with
+[smoltcp](https://github.com/smoltcp-rs/smoltcp) (0BSD).

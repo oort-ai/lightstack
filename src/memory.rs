@@ -178,6 +178,10 @@ pub(crate) struct Ring {
     len: usize,
     /// How far such data reaches behind the end.
     beyond: usize,
+    /// The most that was in it since it was empty, and before that. The next time, it
+    /// has this size from the start, and need not be copied to grow.
+    peak: usize,
+    last_peak: usize,
 }
 
 impl Ring {
@@ -200,8 +204,9 @@ impl Ring {
         let needed = (self.len + additional).min(max);
         if needed > self.buf.len() {
             // Growing by powers of two keeps the number of copies small.
+            let expected = if self.buf.is_empty() { self.last_peak } else { 0 };
             let size = needed.max(1024).next_power_of_two().min(max);
-            for size in [size, needed] {
+            for size in [size.max(expected.next_power_of_two().min(max)), size, needed] {
                 if let Some(buf) = mem.alloc_exact(size, headroom) {
                     self.move_to(mem, buf);
                     break;
@@ -260,6 +265,7 @@ impl Ring {
     pub fn advance(&mut self, n: usize) {
         assert!(n <= self.buf.len() - self.len);
         self.len += n;
+        self.peak = self.peak.max(self.len);
         self.beyond = self.beyond.saturating_sub(n);
     }
 
@@ -323,6 +329,9 @@ impl Ring {
             mem.free(old);
         }
         (self.head, self.len, self.beyond) = (0, 0, 0);
+        if self.peak > 0 {
+            self.last_peak = std::mem::take(&mut self.peak);
+        }
     }
 }
 
@@ -411,5 +420,26 @@ mod tests {
         assert_eq!(ring.reserve(&mut mem, 700 << 10, 4 << 20, HEADROOM), 700 << 10);
         ring.clear(&mut mem);
         assert_eq!(mem.used(), mem.cached());
+    }
+
+    #[test]
+    fn rings_remember_their_size() {
+        let mut mem = Memory::new(1 << 20);
+        let mut ring = Ring::default();
+        let mut fill = |ring: &mut Ring, n: usize| {
+            for _ in 0..n {
+                assert_eq!(ring.reserve(&mut mem, 1000, 100_000, 0), 1000);
+                ring.push(&[1; 1000]);
+            }
+            let capacity = ring.capacity();
+            ring.consume(&mut mem, n * 1000);
+            assert_eq!(ring.capacity(), 0);
+            capacity
+        };
+        assert_eq!(fill(&mut ring, 1), 1024);
+        assert_eq!(fill(&mut ring, 60), 65_536);
+        // The next one gets the same at once, and the one after it only what that needed.
+        assert_eq!(fill(&mut ring, 1), 65_536);
+        assert_eq!(fill(&mut ring, 1), 1024);
     }
 }
