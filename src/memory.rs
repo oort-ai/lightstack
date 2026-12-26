@@ -78,12 +78,14 @@ impl Memory {
         if !self.fits(n) {
             return false;
         }
-        // Large ones first.
-        for class in self.pool.iter_mut().rev() {
-            while self.used + n > self.limit {
-                let Some(b) = class.pop() else { break };
-                self.cached -= b.len() + BUFFER_CHARGE;
-                self.used -= b.len() + BUFFER_CHARGE;
+        if self.used + n > self.limit {
+            // Large ones first.
+            for class in self.pool.iter_mut().rev() {
+                while self.used + n > self.limit {
+                    let Some(b) = class.pop() else { break };
+                    self.cached -= b.len() + BUFFER_CHARGE;
+                    self.used -= b.len() + BUFFER_CHARGE;
+                }
             }
         }
         self.used += n;

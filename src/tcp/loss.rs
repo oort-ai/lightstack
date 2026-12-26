@@ -1,4 +1,4 @@
-use super::{Conn, TcpState};
+use super::{Conn, TcpState, seg_flag};
 use crate::congestion::Lost;
 use crate::recovery::{Cause, Event, Flight};
 use crate::shared::Shared;
@@ -50,10 +50,11 @@ impl Conn {
                 && !self.output_waiting
                 && self.turn.is_none(),
         };
-        debug_assert_eq!(self.sacked_segments, self.segments.iter().filter(|s| s.sacked).count());
+        debug_assert_eq!(self.sacked_segments, self.segments.iter().filter(|s| s.is_sacked()).count());
         // Each round marks some of them, unless a detector does not do its part.
         for _ in 0..=self.segments.len() {
-            let decision = self.detector.evaluate(&event, Flight::of(&self.segments, self.sacked_segments));
+            let decision =
+                self.detector.evaluate(&event, Flight::of(&self.segments, self.sacked_segments, sh.epoch));
             self.detector_at = decision.next;
             if !decision.lost.is_empty() || decision.repaired.is_some() {
                 new_loss |= !decision.lost.is_empty();
@@ -69,7 +70,7 @@ impl Conn {
                     if let Some(s) = self.segments.get(i)
                         && (s.seq, s.end()) == (range.start, range.end)
                     {
-                        repeated |= s.transmissions > 1 && !s.lost;
+                        repeated |= s.transmissions > 1 && !s.is_lost();
                         self.mark_lost(sh, i);
                     }
                 }
@@ -99,7 +100,7 @@ impl Conn {
 
     fn mark_lost(&mut self, sh: &Shared, i: usize) {
         let s = &mut self.segments[i];
-        if s.lost {
+        if s.is_lost() {
             return;
         }
         if self.undo.valid {
@@ -110,9 +111,9 @@ impl Conn {
                 self.undo.count += 1;
             }
         }
-        (s.lost, s.pmtu_repair) = (true, false);
+        s.flags = (s.flags | seg_flag::LOST) & !seg_flag::PMTU_REPAIR;
         let size = u64::from(s.size());
-        if !s.sacked {
+        if !s.is_sacked() {
             self.in_flight -= size;
         }
         self.lost += size;
@@ -121,8 +122,8 @@ impl Conn {
             lost_bytes: size,
             delivered: self.delivered,
             sample_lost: self.lost - s.lost_before,
-            tx_in_flight: s.tx_in_flight,
-            app_limited: s.app_limited,
+            tx_in_flight: u64::from(s.tx_in_flight),
+            app_limited: s.is_app_limited(),
         });
         let seq = s.seq;
         self.note_repair(seq);
@@ -130,9 +131,9 @@ impl Conn {
 
     /// Sends the first segment that was lost, whatever the window says.
     pub(super) fn retransmit(&mut self, sh: &mut Shared) {
-        if let Some(i) = self.segments.iter().position(|s| s.lost && !s.sacked) {
+        if let Some(i) = self.segments.iter().position(|s| s.is_lost() && !s.is_sacked()) {
             self.resend(sh, i);
-        } else if let Some(i) = self.segments.iter().position(|s| !s.sacked) {
+        } else if let Some(i) = self.segments.iter().position(|s| !s.is_sacked()) {
             self.mark_lost(sh, i);
             self.resend(sh, i);
         }
@@ -150,12 +151,15 @@ impl Conn {
         let sent = if len > 0 && !after(self.snd_nxt.wrapping_add(len as u32), right) {
             self.send_new(sh, len, mss, TcpFlags::default()).then(|| self.segments.len() - 1)
         } else {
-            let last = self.segments.iter().rposition(|s| s.len > 0 && !s.sacked && !s.lost && !s.repair);
+            let last = self
+                .segments
+                .iter()
+                .rposition(|s| s.len > 0 && !s.is_sacked() && !s.is_lost() && !s.is_repair());
             last.filter(|&i| self.resend(sh, i))
         };
         if let Some(i) = sent {
             self.tail_probes += 1;
-            let description = self.segments[i].describe();
+            let description = self.segments[i].describe(sh.epoch);
             self.detector.on_sent(&description, self.snd_nxt, true);
             self.rto_at = Some(sh.now + self.rto);
         }

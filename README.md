@@ -95,9 +95,22 @@ in the cloud (Intel Xeon, 2.1 GHz), which differ by up to 10 %. Other machines h
 numbers.
 
 - **Large packets**, or GSO: both are about as fast. Most of the time goes into copies.
-- **Small packets on few connections: smoltcp is faster**, by 1.2 to 1.7 times. For each
-  packet, lightstack keeps a record of what is in flight, accounts for memory, and looks
-  up the connection.
+- **Small packets on few connections: smoltcp is faster**, by 1.2 to 1.7 times. This is an
+  architectural trade-off:
+  - **Per-segment tracking**: for every packet in flight, lightstack records segment
+    metadata to support BBR, RACK-TLP, SACK, and delivery-rate sampling; smoltcp only
+    tracks a few window cursors.
+  - **Memory budgets and dynamic buffers**: lightstack accounts for every packet, segment,
+    and buffer against a global memory limit and grows/shrinks buffers on demand; smoltcp
+    uses fixed pre-allocated buffers with no per-packet accounting.
+  - **Scheduling, events, and timers**: lightstack routes packets through an output queue
+    (for FIFO/fair scheduling, CoDel, and batching), maintains a timer heap, and emits
+    deduplicated events; smoltcp writes packets in place into the device's `TxToken` with
+    no intermediate queue or event layer.
+  - **Full connection lifecycle**: in the open/close and UDP benchmarks, lightstack
+    allocates and tears down real connections (including flow tables and `TIME-WAIT`) and
+    forwards datagrams without a pre-bound socket, whereas smoltcp reuses the same two
+    pre-allocated sockets in place.
 - **Many connections: lightstack is faster.** smoltcp looks at each of its sockets every
   time it is polled, and lightstack only at those that have something to do.
 

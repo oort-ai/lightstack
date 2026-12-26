@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use super::{Conn, MAX_RTO, MAX_SEGMENTS, MIN_RTO, SEGMENT_CHARGE, SendSegment, TcpState, event};
+use super::{Conn, MAX_RTO, MAX_SEGMENTS, MIN_RTO, SEGMENT_CHARGE, SendSegment, TcpState, event, seg_flag};
 use crate::congestion::Ack;
 use crate::recovery::Cause;
 use crate::shared::Shared;
@@ -17,18 +17,18 @@ struct Sample {
 
 impl Conn {
     /// Counts the first `n` bytes of a segment as delivered.
-    fn credit(&mut self, sample: &mut Sample, i: usize, n: u32, now: Instant) {
+    fn credit(&mut self, sample: &mut Sample, i: usize, n: u32, now: Instant, epoch: Instant) {
         let s = &self.segments[i];
-        if n <= s.delivered_bytes {
+        if n <= u32::from(s.delivered_bytes) {
             return;
         }
         if self.watched {
-            let mut description = s.describe();
+            let mut description = s.describe(epoch);
             description.range.end = s.seq.wrapping_add(n);
             self.detector.on_delivered(&description, now);
         }
-        sample.bytes += u64::from(n - s.delivered_bytes);
-        if sample.segment.is_none_or(|other| s.sent >= other.sent) {
+        sample.bytes += u64::from(n - u32::from(s.delivered_bytes));
+        if sample.segment.is_none_or(|other| s.sent_ns >= other.sent_ns) {
             sample.segment = Some(*s);
         }
     }
@@ -79,14 +79,14 @@ impl Conn {
                     if after(s.end(), block.end) {
                         break;
                     }
-                    if !s.sacked {
+                    if !s.is_sacked() {
                         let size = s.size();
                         if s.transmissions == 1 {
-                            let rtt = now.saturating_duration_since(s.sent);
+                            let rtt = Duration::from_nanos(sh.now_ns().saturating_sub(s.sent_ns));
                             sack_rtt = Some(sack_rtt.map_or(rtt, |other: Duration| other.min(rtt)));
                         }
-                        self.credit(&mut sample, i, size, now);
-                        self.segments[i].delivered_bytes = size;
+                        self.credit(&mut sample, i, size, now, sh.epoch);
+                        self.segments[i].delivered_bytes = size as u16;
                         self.set_sacked(i, true);
                     }
                 }
@@ -102,7 +102,7 @@ impl Conn {
         // If it stops at data that was acknowledged selectively, the peer has
         // probably discarded that. But a later acknowledgement may just have
         // been faster, so it gets some time.
-        let head_sacked = self.segments.front().is_some_and(|s| s.sacked);
+        let head_sacked = self.segments.front().is_some_and(|s| s.is_sacked());
         let suspicious = acked > 0 && head_sacked;
         if !head_sacked {
             self.renege_at = None;
@@ -154,14 +154,16 @@ impl Conn {
             event.prior_delivered = s.delivered;
             event.sample_delivered = self.delivered - s.delivered;
             event.sample_lost = self.lost - s.lost_before;
-            event.tx_in_flight = s.tx_in_flight;
-            event.app_limited = s.app_limited;
-            let interval = now
-                .saturating_duration_since(s.delivered_at)
-                .max(s.sent.saturating_duration_since(s.first_flight));
-            if !interval.is_zero() {
-                self.first_flight = s.sent;
+            event.tx_in_flight = u64::from(s.tx_in_flight);
+            event.app_limited = s.is_app_limited();
+            let interval_ns = sh
+                .now_ns()
+                .saturating_sub(s.delivered_at_ns)
+                .max(s.sent_ns.saturating_sub(s.first_flight_ns));
+            if interval_ns > 0 {
+                self.first_flight = sh.instant(s.sent_ns);
                 if !suspicious {
+                    let interval = Duration::from_nanos(interval_ns);
                     event.delivery_rate = (event.sample_delivered as f64 / interval.as_secs_f64()) as u64;
                 }
             }
@@ -208,6 +210,7 @@ impl Conn {
     /// clear which transmission it is for.
     fn advance(&mut self, sh: &mut Shared, sample: &mut Sample, ack: u32) -> Option<Duration> {
         let now = sh.now;
+        let now_ns = sh.now_ns();
         self.snd_una = ack;
         (self.duplicates, self.retries) = (0, 0);
         let (mut rtt, mut ambiguous, mut fin) = (None, false, false);
@@ -215,24 +218,25 @@ impl Conn {
             && after(ack, s.seq)
         {
             let n = ack.wrapping_sub(s.seq).min(s.size());
-            self.credit(sample, 0, n, now);
+            self.credit(sample, 0, n, now, sh.epoch);
             if s.transmissions == 1 {
-                rtt = Some(now.saturating_duration_since(s.sent)).filter(|rtt| !rtt.is_zero());
+                let ns = now_ns.saturating_sub(s.sent_ns);
+                rtt = (ns > 0).then(|| Duration::from_nanos(ns));
             } else {
                 ambiguous = true;
             }
-            if !s.sacked && !s.lost {
+            if !s.is_sacked() && !s.is_lost() {
                 self.in_flight -= u64::from(n);
             }
             if n < s.size() {
                 let front = &mut self.segments[0];
-                front.delivered_bytes = front.delivered_bytes.saturating_sub(n);
+                front.delivered_bytes = front.delivered_bytes.saturating_sub(n as u16);
                 front.seq = ack;
-                front.len -= n;
+                front.len -= n as u16;
                 break;
             }
             self.segments.pop_front();
-            self.sacked_segments -= usize::from(s.sacked);
+            self.sacked_segments -= usize::from(s.is_sacked());
             sh.mem.release(SEGMENT_CHARGE);
             fin |= s.control.has(TcpFlags::FIN);
         }
@@ -303,15 +307,15 @@ impl Conn {
             }
             self.set_sacked(i, false);
             let whole = &mut self.segments[i];
-            (whole.repair, whole.pmtu_repair) = (true, true);
+            whole.flags |= seg_flag::REPAIR | seg_flag::PMTU_REPAIR;
             let whole = *whole;
             self.note_repair(whole.seq);
-            for offset in (0..whole.len).step_by(mss as usize) {
-                let len = mss.min(whole.len - offset);
+            for offset in (0..u32::from(whole.len)).step_by(mss as usize) {
+                let len = mss.min(u32::from(whole.len) - offset) as u16;
                 pieces.push_back(SendSegment {
                     seq: whole.seq.wrapping_add(offset),
                     len,
-                    delivered_bytes: whole.delivered_bytes.saturating_sub(offset).min(len),
+                    delivered_bytes: whole.delivered_bytes.saturating_sub(offset as u16).min(len),
                     ..whole
                 });
             }

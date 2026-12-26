@@ -1,7 +1,95 @@
 //! Small containers, timers and random numbers.
 
+use std::collections::HashMap;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::time::{Duration, Instant};
+
+/// A fast, keyed hasher for internal tables. The key comes from [`Secret`], so
+/// callers cannot predict collisions without a fixed seed.
+#[derive(Clone, Copy)]
+pub(crate) struct FastBuildHasher {
+    seed: u64,
+}
+
+impl FastBuildHasher {
+    pub fn new(seed: u64) -> Self {
+        FastBuildHasher { seed: seed | 1 }
+    }
+}
+
+pub(crate) struct FastHasher {
+    state: u64,
+}
+
+const K: u64 = 0xf135_7aea_2e62_a9c5;
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, value: u64) {
+        self.state = self.state.wrapping_add(value).wrapping_mul(K);
+        self.state ^= self.state >> 32;
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher { state: self.seed }
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, tail) = bytes.split_at(8);
+            self.mix(u64::from_ne_bytes(head.try_into().unwrap()));
+            bytes = tail;
+        }
+        if bytes.len() >= 4 {
+            let (head, tail) = bytes.split_at(4);
+            self.mix(u64::from(u32::from_ne_bytes(head.try_into().unwrap())));
+            bytes = tail;
+        }
+        for &b in bytes {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
 const NONE: u32 = u32::MAX;
 

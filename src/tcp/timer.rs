@@ -67,7 +67,7 @@ impl Conn {
         }
         if due(self.renege_at) {
             self.renege_at = None;
-            if self.segments.front().is_some_and(|s| s.sacked) {
+            if self.segments.front().is_some_and(|s| s.is_sacked()) {
                 if !self.recovering {
                     self.begin_recovery(sh);
                 }

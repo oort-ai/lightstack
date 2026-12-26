@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use super::{Conn, HEADER, MAX_SEGMENTS, SEGMENT_CHARGE, SendSegment, TIMESTAMPS_LEN, TcpState};
+use super::{Conn, HEADER, MAX_SEGMENTS, SEGMENT_CHARGE, SendSegment, TIMESTAMPS_LEN, TcpState, seg_flag};
 use crate::congestion::{MAX_BURST_PACKETS, PACING_QUANTUM, Sent};
 use crate::recovery::Cause;
 use crate::shared::Shared;
@@ -198,10 +198,10 @@ impl Conn {
 
     pub(super) fn set_sacked(&mut self, i: usize, sacked: bool) {
         let s = &mut self.segments[i];
-        if s.sacked == sacked {
+        if s.is_sacked() == sacked {
             return;
         }
-        if !s.lost {
+        if !s.is_lost() {
             let size = u64::from(s.size());
             if sacked {
                 self.in_flight -= size;
@@ -209,9 +209,9 @@ impl Conn {
                 self.in_flight += size;
             }
         }
-        s.sacked = sacked;
+        s.set_flag(seg_flag::SACKED, sacked);
         if sacked {
-            (s.lost, s.repair) = (false, false);
+            s.flags &= !(seg_flag::LOST | seg_flag::REPAIR);
             self.sacked_segments += 1;
         } else {
             self.sacked_segments -= 1;
@@ -250,25 +250,22 @@ impl Conn {
             sh.mem.release(count * SEGMENT_CHARGE);
             return false;
         }
+        let now_ns = sh.now_ns();
         for part in 0..count {
             self.segments.push_back(SendSegment {
-                seq: self.snd_nxt,
-                len: (len - part * mss).min(mss) as u32,
-                control,
-                transmissions: 0,
-                sent: sh.now,
-                retransmit_end: 0,
-                sacked: false,
-                lost: false,
-                repair: false,
-                pmtu_repair: false,
-                app_limited: false,
-                delivered_bytes: 0,
+                sent_ns: now_ns,
                 delivered: 0,
-                delivered_at: sh.now,
-                first_flight: sh.now,
+                delivered_at_ns: now_ns,
+                first_flight_ns: now_ns,
                 lost_before: 0,
+                seq: self.snd_nxt,
+                retransmit_end: 0,
                 tx_in_flight: 0,
+                len: (len - part * mss).min(mss) as u16,
+                delivered_bytes: 0,
+                transmissions: 0,
+                control,
+                flags: 0,
             });
             self.note_sent(sh, self.segments.len() - 1);
         }
@@ -279,11 +276,12 @@ impl Conn {
     /// Updates everything that depends on what was sent, and when.
     fn note_sent(&mut self, sh: &mut Shared, i: usize) {
         let now = sh.now;
+        let now_ns = sh.now_ns();
         let send_end = self.send_end();
         let s = &mut self.segments[i];
         let (size, first) = (u64::from(s.size()), s.transmissions == 0);
         // Whether this adds to what is in flight.
-        let adds = first || s.lost && !s.sacked;
+        let adds = first || s.is_lost() && !s.is_sacked();
         let idle = first && self.snd_una == self.snd_nxt;
         if idle {
             (self.first_flight, self.delivered_at) = (now, now);
@@ -301,27 +299,29 @@ impl Conn {
             let pending = self.in_flight + if first { size } else { 0 };
             self.app_limited_until = (self.delivered + pending.min(outstanding)).max(1);
         }
-        s.app_limited = self.app_limited_until > 0;
+        let app_limited = self.app_limited_until > 0;
+        s.set_flag(seg_flag::APP_LIMITED, app_limited);
         s.delivered = self.delivered;
-        s.delivered_at = self.delivered_at;
-        s.first_flight = self.first_flight;
+        s.delivered_at_ns = sh.offset_ns(self.delivered_at);
+        s.first_flight_ns = sh.offset_ns(self.first_flight);
         s.lost_before = self.lost;
-        s.tx_in_flight = self.in_flight + if adds { size } else { 0 };
+        let tx_in_flight = self.in_flight + if adds { size } else { 0 };
+        s.tx_in_flight = tx_in_flight.min(u32::MAX as u64) as u32;
         self.controller.on_sent(&Sent {
             now,
             bytes: size,
             bytes_in_flight: self.in_flight,
             delivered: self.delivered,
-            app_limited: s.app_limited,
+            app_limited,
             idle_restart: idle,
             retransmission: !first,
         });
         if adds {
             self.in_flight += size;
         }
-        (s.lost, s.repair) = (false, false);
-        s.sent = now;
-        s.transmissions += 1;
+        s.flags &= !(seg_flag::LOST | seg_flag::REPAIR);
+        s.sent_ns = now_ns;
+        s.transmissions = s.transmissions.saturating_add(1);
         if first {
             self.snd_nxt = s.end();
         } else {
@@ -330,7 +330,7 @@ impl Conn {
             sh.stats.retransmissions += 1;
         }
         if self.watched {
-            let description = s.describe();
+            let description = s.describe(sh.epoch);
             self.detector.on_sent(&description, self.snd_nxt, false);
         }
         // The window need not be a multiple of the segment size.
@@ -377,7 +377,7 @@ impl Conn {
             if let Some(i) = self.next_repair() {
                 let s = &self.segments[i];
                 // The replacement of a segment that was too large takes no more room.
-                if s.lost && self.in_flight + u64::from(s.size()) > self.controller.window() {
+                if s.is_lost() && self.in_flight + u64::from(s.size()) > self.controller.window() {
                     break;
                 }
                 if budget == 0 || self.pace_at.is_some_and(|at| at > now) {
@@ -474,7 +474,7 @@ impl Conn {
     fn next_repair(&mut self) -> Option<usize> {
         let from = self.repair_from?;
         let start = self.segments.partition_point(|s| before(s.seq, from));
-        let next = (start..self.segments.len()).find(|&i| self.segments[i].lost || self.segments[i].repair);
+        let next = (start..self.segments.len()).find(|&i| self.segments[i].is_lost() || self.segments[i].is_repair());
         self.repair_from = next.map(|i| self.segments[i].seq);
         next
     }

@@ -52,7 +52,11 @@ impl Stack {
         if dst.port() == 0 {
             return Err(Error::Malformed);
         }
-        let bound = Endpoint::candidates(dst).iter().find_map(|e| self.udp_bound.get(e)).copied();
+        let bound = if self.udp_bound.is_empty() {
+            None
+        } else {
+            Endpoint::candidates(dst).iter().find_map(|e| self.udp_bound.get(e)).copied()
+        };
         let Some(key) = bound else {
             if !self.sh.config.forward_udp {
                 self.send_port_unreachable(p);

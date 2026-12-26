@@ -2,7 +2,7 @@
 
 use std::hash::Hash;
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::memory::Memory;
@@ -59,6 +59,21 @@ impl Shared {
     /// For TCP timestamps, which count milliseconds.
     pub fn timestamp(&self) -> u32 {
         self.now.saturating_duration_since(self.epoch).as_millis() as u32
+    }
+
+    #[inline]
+    pub fn offset_ns(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.epoch).as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    pub fn now_ns(&self) -> u64 {
+        self.offset_ns(self.now)
+    }
+
+    #[inline]
+    pub fn instant(&self, ns: u64) -> Instant {
+        self.epoch + Duration::from_nanos(ns)
     }
 
     /// A packet with an IP header, and `len` arbitrary bytes for what it carries.

@@ -106,52 +106,100 @@ pub(crate) mod event {
     pub const CLOSED: u8 = 16;
 }
 
+pub(crate) mod seg_flag {
+    pub const SACKED: u8 = 1 << 0;
+    pub const LOST: u8 = 1 << 1;
+    pub const REPAIR: u8 = 1 << 2;
+    pub const PMTU_REPAIR: u8 = 1 << 3;
+    pub const APP_LIMITED: u8 = 1 << 4;
+}
+
 /// Data that was sent. The bytes stay in [`Conn::tx`].
+///
+/// Kept to a single 64-byte cache line so per-segment bookkeeping stays cheap.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SendSegment {
-    seq: u32,
-    len: u32,
-    /// SYN or FIN, for a segment without data.
-    control: TcpFlags,
-    transmissions: u32,
-    sent: Instant,
-    retransmit_end: u32,
-    sacked: bool,
-    lost: bool,
-    repair: bool,
-    pmtu_repair: bool,
-    app_limited: bool,
-    /// How much of it was counted as delivered.
-    delivered_bytes: u32,
+    /// Nanoseconds since [`Shared::epoch`].
+    sent_ns: u64,
     // The state of the connection when it was sent, to measure the delivery rate.
     delivered: u64,
-    delivered_at: Instant,
-    first_flight: Instant,
+    delivered_at_ns: u64,
+    first_flight_ns: u64,
     lost_before: u64,
-    tx_in_flight: u64,
+    seq: u32,
+    retransmit_end: u32,
+    tx_in_flight: u32,
+    len: u16,
+    /// How much of it was counted as delivered.
+    delivered_bytes: u16,
+    transmissions: u16,
+    /// SYN or FIN, for a segment without data.
+    control: TcpFlags,
+    flags: u8,
 }
 
 impl SendSegment {
     /// The sequence numbers that it takes.
+    #[inline]
     fn size(&self) -> u32 {
-        self.len + u32::from(self.control.0 != 0)
+        u32::from(self.len) + u32::from(self.control.0 != 0)
     }
 
+    #[inline]
     fn end(&self) -> u32 {
         self.seq.wrapping_add(self.size())
     }
 
-    pub fn describe(&self) -> Segment {
+    #[inline]
+    fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
+    #[inline]
+    fn set_flag(&mut self, flag: u8, on: bool) {
+        if on {
+            self.flags |= flag;
+        } else {
+            self.flags &= !flag;
+        }
+    }
+
+    #[inline]
+    fn is_sacked(&self) -> bool {
+        self.has(seg_flag::SACKED)
+    }
+
+    #[inline]
+    fn is_lost(&self) -> bool {
+        self.has(seg_flag::LOST)
+    }
+
+    #[inline]
+    fn is_repair(&self) -> bool {
+        self.has(seg_flag::REPAIR)
+    }
+
+    #[inline]
+    fn is_pmtu_repair(&self) -> bool {
+        self.has(seg_flag::PMTU_REPAIR)
+    }
+
+    #[inline]
+    fn is_app_limited(&self) -> bool {
+        self.has(seg_flag::APP_LIMITED)
+    }
+
+    pub fn describe(&self, epoch: Instant) -> Segment {
         Segment {
             range: SackBlock { start: self.seq, end: self.end() },
-            sent: self.sent,
-            transmissions: self.transmissions,
+            sent: epoch + Duration::from_nanos(self.sent_ns),
+            transmissions: u32::from(self.transmissions),
             retransmit_end: self.retransmit_end,
-            sacked: self.sacked,
-            lost: self.lost,
-            repair: self.repair,
+            sacked: self.is_sacked(),
+            lost: self.is_lost(),
+            repair: self.is_repair(),
             data: self.len > 0,
-            pmtu_repair: self.pmtu_repair,
+            pmtu_repair: self.is_pmtu_repair(),
         }
     }
 }
@@ -713,6 +761,7 @@ mod tests {
 
     #[test]
     fn charges_cover_the_memory() {
+        assert!(size_of::<SendSegment>() <= 64, "{}", size_of::<SendSegment>());
         assert!(size_of::<SendSegment>() <= SEGMENT_CHARGE, "{}", size_of::<SendSegment>());
         // The largest controller, the detector, and entries of tables.
         let conn = size_of::<Conn>() + 640 + 256 + 128;

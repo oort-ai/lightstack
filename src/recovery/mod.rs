@@ -44,20 +44,20 @@ pub struct Flight<'a>(Inner<'a>);
 
 #[derive(Clone, Copy)]
 enum Inner<'a> {
-    /// With the number of those that are sacked.
-    Connection(&'a VecDeque<SendSegment>, usize),
+    /// With the number of those that are sacked, and the stack's epoch.
+    Connection(&'a VecDeque<SendSegment>, usize, Instant),
     Slice(&'a [Segment]),
 }
 
 impl<'a> Flight<'a> {
-    pub(crate) fn of(segments: &'a VecDeque<SendSegment>, sacked: usize) -> Self {
-        Flight(Inner::Connection(segments, sacked))
+    pub(crate) fn of(segments: &'a VecDeque<SendSegment>, sacked: usize, epoch: Instant) -> Self {
+        Flight(Inner::Connection(segments, sacked, epoch))
     }
 
     /// The number of segments.
     pub fn len(&self) -> usize {
         match self.0 {
-            Inner::Connection(s, _) => s.len(),
+            Inner::Connection(s, _, _) => s.len(),
             Inner::Slice(s) => s.len(),
         }
     }
@@ -65,7 +65,7 @@ impl<'a> Flight<'a> {
     /// How many of them the peer has. Unlike a look at each, this costs nothing.
     pub fn sacked(&self) -> usize {
         match self.0 {
-            Inner::Connection(_, sacked) => sacked,
+            Inner::Connection(_, sacked, _) => sacked,
             Inner::Slice(s) => s.iter().filter(|s| s.sacked).count(),
         }
     }
@@ -82,7 +82,7 @@ impl<'a> Flight<'a> {
     /// If there are fewer.
     pub fn get(&self, index: usize) -> Segment {
         match self.0 {
-            Inner::Connection(s, _) => s[index].describe(),
+            Inner::Connection(s, _, epoch) => s[index].describe(epoch),
             Inner::Slice(s) => s[index],
         }
     }

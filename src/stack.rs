@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use crate::shared::Shared;
 use crate::stats::Stats;
 use crate::tcp::{CONNECTION_CHARGE, Conn, FlowKey, Reject, Tcp, TcpState, Verdict, event};
 use crate::udp::{Datagram, UdpSocket};
-use crate::util::{Key, Slab, Timers, TokenBucket, earliest};
+use crate::util::{FastBuildHasher, FastMap, Key, Slab, Timers, TokenBucket, earliest};
 use crate::wire::{ICMP, ICMPV6, IpPacket, TCP, TcpFlags, TcpSegment, UDP, put16, put32, transport_checksum};
 
 /// Refers to a TCP connection of a [`Stack`], until that is closed.
@@ -167,13 +167,13 @@ impl KeyQueue {
 pub struct Stack {
     pub(crate) sh: Shared,
     pub(crate) conns: Slab<Conn>,
-    flows: HashMap<FlowKey, Key>,
+    flows: FastMap<FlowKey, Key>,
     /// The connection of the last segment. The next one is often for the same.
     recent: Option<Key>,
     timers: Timers,
     expired: Vec<u32>,
     pending: usize,
-    listeners: HashMap<Endpoint, Accept>,
+    listeners: FastMap<Endpoint, Accept>,
     /// Connections in TIME-WAIT that belong to nobody, the oldest first.
     time_wait: BTreeMap<u64, Key>,
     time_wait_next: u64,
@@ -185,7 +185,7 @@ pub struct Stack {
     next_port: u16,
     pub(crate) fragments: Fragments,
     pub(crate) udp: Slab<UdpSocket>,
-    pub(crate) udp_bound: HashMap<Endpoint, Key>,
+    pub(crate) udp_bound: FastMap<Endpoint, Key>,
     pub(crate) udp_events: VecDeque<Key>,
     pub(crate) datagrams: VecDeque<Datagram>,
     pub(crate) pings: VecDeque<Ping>,
@@ -209,15 +209,18 @@ impl Stack {
         });
         let mut sh = Shared::new(config, now);
         let next_port = sh.random() as u16;
+        let flows = FastMap::with_hasher(FastBuildHasher::new(sh.random()));
+        let listeners = FastMap::with_hasher(FastBuildHasher::new(sh.random()));
+        let udp_bound = FastMap::with_hasher(FastBuildHasher::new(sh.random()));
         Ok(Stack {
             sh,
             conns: Slab::new(),
-            flows: HashMap::new(),
+            flows,
             recent: None,
             timers: Timers::default(),
             expired: Vec::new(),
             pending: 0,
-            listeners: HashMap::new(),
+            listeners,
             time_wait: BTreeMap::new(),
             time_wait_next: 0,
             events: KeyQueue::default(),
@@ -228,7 +231,7 @@ impl Stack {
             next_port,
             fragments: Fragments::default(),
             udp: Slab::new(),
-            udp_bound: HashMap::new(),
+            udp_bound,
             udp_events: VecDeque::new(),
             datagrams: VecDeque::new(),
             pings: VecDeque::new(),
