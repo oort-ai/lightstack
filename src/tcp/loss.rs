@@ -20,6 +20,13 @@ impl Conn {
         if self.state == TcpState::Closed {
             return false;
         }
+        // Nothing that the classic way would look at. This is so for nearly every packet.
+        if !self.watched
+            && (matches!(cause, Cause::Transmit | Cause::Timer)
+                || cause == Cause::Ack && !self.recovering && !has_sack && !duplicate)
+        {
+            return false;
+        }
         let now = sh.now;
         let (was_recovering, prior_flight) = (self.recovering, self.in_flight);
         let (mut new_loss, mut repeated) = (false, false);
@@ -38,7 +45,10 @@ impl Conn {
             dsack,
             in_recovery: self.recovering,
             recovery_done: self.recovering && !before(self.snd_una, self.recover),
-            can_probe: !self.handshaking() && self.peer_window > 0 && !self.output_waiting,
+            can_probe: !self.handshaking()
+                && self.peer_window > 0
+                && !self.output_waiting
+                && self.turn.is_none(),
         };
         debug_assert_eq!(self.sacked_segments, self.segments.iter().filter(|s| s.sacked).count());
         // Each round marks some of them, unless a detector does not do its part.

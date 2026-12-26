@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::{period, rate};
 use lightstack::congestion::CongestionControl;
-use lightstack::{Accept, Config, Endpoint, Event, LossRecovery, Reject, Stack, TcpHandle};
+use lightstack::{Accept, Config, Endpoint, Event, LossRecovery, Reject, Scheduler, Stack, TcpHandle};
 
 struct Pair {
     client: Stack,
@@ -178,18 +178,27 @@ fn datagrams(time: Duration) {
 fn main() {
     let (time, connections) = period();
     // The checksums are computed, but the other side does not verify them.
-    // A short queue keeps the packets in the caches, as in `smoltcp.rs`.
-    let config = |mtu| Config { mtu, queue_packets: 16, max_receive_buffer: 1 << 20, ..Config::default() };
+    let config = |mtu| Config { mtu, max_receive_buffer: 1 << 20, ..Config::default() };
     bulk(time, "TCP, MTU 1500", config(1500));
     bulk(time, "TCP, MTU 15000", config(15_000));
     let without = Config { transport_checksums: false, ..config(15_000) };
     bulk(time, "TCP, MTU 15000, without checksums", without);
     bulk(time, "TCP, MTU 1500, with GSO", Config { gso_max_size: 65_535, ..config(1500) });
-    let tunnel = Config { congestion_control: CongestionControl::Bbr, ..config(1500) };
-    bulk(time, "TCP, MTU 1500, BBR and RACK-TLP", Config { loss_recovery: LossRecovery::RackTlp, ..tunnel });
     round_trips(time);
     connections.into_iter().for_each(|n| many(time, n));
     open_and_close(time);
-    rejections(time);
     datagrams(time);
+
+    println!("\nWhat smoltcp does not have:");
+    for mtu in [1500, 15_000] {
+        let bbr = Config { congestion_control: CongestionControl::Bbr, ..config(mtu) };
+        let rack = Config { loss_recovery: LossRecovery::RackTlp, ..config(mtu) };
+        let both = Config { loss_recovery: LossRecovery::RackTlp, ..bbr.clone() };
+        bulk(time, &format!("TCP, MTU {mtu}, BBR"), bbr);
+        bulk(time, &format!("TCP, MTU {mtu}, RACK-TLP"), rack);
+        bulk(time, &format!("TCP, MTU {mtu}, BBR and RACK-TLP"), both);
+        let fair = Config { scheduler: Scheduler::Fair, ..config(mtu) };
+        bulk(time, &format!("TCP, MTU {mtu}, fair scheduler"), fair);
+    }
+    rejections(time);
 }

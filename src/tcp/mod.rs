@@ -12,13 +12,14 @@ mod send;
 mod timer;
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::congestion::{BbrState, Controller, ControllerConfig};
 use crate::error::Error;
 use crate::memory::{Memory, Ring};
-use crate::recovery::{Detector, Segment};
+use crate::recovery::{Detector, LossRecovery, Segment};
 use crate::shared::Shared;
 use crate::wire::{SackBlock, TcpFlags, TcpOptions};
 
@@ -67,10 +68,33 @@ pub enum TcpState {
 }
 
 /// The addresses that tell connections apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FlowKey {
     pub local: SocketAddr,
     pub remote: SocketAddr,
+}
+
+/// In fewer and larger pieces than the derived one, since every packet needs it.
+impl Hash for FlowKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let ports = u32::from(self.local.port()) << 16 | u32::from(self.remote.port());
+        match (self.local.ip(), self.remote.ip()) {
+            (IpAddr::V4(local), IpAddr::V4(remote)) => {
+                state.write_u64(u64::from(local.to_bits()) << 32 | u64::from(remote.to_bits()));
+            }
+            (local, remote) => {
+                for ip in [local, remote] {
+                    let bits = match ip {
+                        IpAddr::V4(ip) => ip.to_bits().into(),
+                        IpAddr::V6(ip) => ip.to_bits(),
+                    };
+                    state.write_u64((bits >> 64) as u64);
+                    state.write_u64(bits as u64);
+                }
+            }
+        }
+        state.write_u32(ports);
+    }
 }
 
 /// What to tell the application.
@@ -193,6 +217,8 @@ pub(crate) struct Conn {
     pub error: Option<Error>,
     controller: Box<dyn Controller>,
     detector: Box<dyn Detector>,
+    /// Whether the detector has to know of everything.
+    watched: bool,
     seed: u64,
 
     // What is sent.
@@ -290,6 +316,8 @@ pub(crate) struct Conn {
     // The stack, which keeps track of these.
     pub output_waiting: bool,
     pub memory_waiting: bool,
+    /// How many bytes it wants to send when it is its turn.
+    pub turn: Option<usize>,
     pub listed: Listed,
 }
 
@@ -301,6 +329,7 @@ pub(crate) struct Listed {
     pub events: bool,
     pub output: bool,
     pub memory: bool,
+    pub turn: bool,
     pub time_wait: Option<u64>,
 }
 
@@ -324,6 +353,7 @@ impl Conn {
             state,
             error: None,
             controller: sh.config.congestion_control.build(controller),
+            watched: !matches!(sh.config.loss_recovery, LossRecovery::Classic),
             detector: sh.config.loss_recovery.build(),
             seed,
             iss,
@@ -399,6 +429,7 @@ impl Conn {
             events: 0,
             output_waiting: false,
             memory_waiting: false,
+            turn: None,
             listed: Listed::default(),
         }
     }
@@ -503,7 +534,7 @@ impl Conn {
         if self.released {
             self.rx.clear(&mut sh.mem);
         }
-        (self.output_waiting, self.memory_waiting) = (false, false);
+        (self.output_waiting, self.memory_waiting, self.turn) = (false, false, None);
         self.events |= event::CLOSED;
     }
 

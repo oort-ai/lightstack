@@ -63,6 +63,11 @@ impl Memory {
         self.used - self.cached + n <= self.limit
     }
 
+    /// Whether it is fine to keep more than necessary.
+    pub fn is_plentiful(&self) -> bool {
+        self.fits(self.limit / 2)
+    }
+
     /// Whether [`alloc`](Self::alloc) would succeed.
     pub fn can_alloc(&self, size: usize) -> bool {
         self.fits(rounded(size) + BUFFER_CHARGE)
@@ -178,10 +183,13 @@ pub(crate) struct Ring {
     len: usize,
     /// How far such data reaches behind the end.
     beyond: usize,
-    /// The most that was in it since it was empty, and before that. The next time, it
-    /// has this size from the start, and need not be copied to grow.
+    /// The most that was in it lately, and before that. It does not become smaller than
+    /// this, and has this size from the start after it was empty: otherwise, most of
+    /// the time goes into copies.
     peak: usize,
     last_peak: usize,
+    /// How much was removed since `peak` was begun.
+    passed: usize,
 }
 
 impl Ring {
@@ -301,9 +309,16 @@ impl Ring {
             return;
         }
         self.head = self.position(n);
+        // This also ends if the queue is never empty.
+        self.passed += n;
+        if self.passed >= 2 * self.buf.len() {
+            self.last_peak = std::mem::replace(&mut self.peak, self.len);
+            self.passed = 0;
+        }
         let size = self.buf.len().next_power_of_two() / 2;
         if size >= 16 << 10
             && self.len + self.beyond <= size / 2
+            && (size >= self.peak.max(self.last_peak) || !mem.is_plentiful())
             && let Some(buf) = mem.alloc_exact(size, 0)
         {
             self.move_to(mem, buf);
@@ -328,7 +343,7 @@ impl Ring {
         if !old.is_empty() {
             mem.free(old);
         }
-        (self.head, self.len, self.beyond) = (0, 0, 0);
+        (self.head, self.len, self.beyond, self.passed) = (0, 0, 0, 0);
         if self.peak > 0 {
             self.last_peak = std::mem::take(&mut self.peak);
         }

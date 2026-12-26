@@ -3,6 +3,9 @@
 //! Hosts take turns by deficit round robin, and so do the flows of a host, so that
 //! a host does not get more by opening more flows. In each flow, packets are
 //! dropped as by CoDel (RFC 8289) if they had to wait for too long.
+//!
+//! What waits can also be the turn of somebody who makes packets only then. It has a
+//! size, so that it gets no more than others, but it takes no room and is never dropped.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -26,10 +29,14 @@ struct Item<T> {
     bytes: usize,
     weight: u8,
     at: Instant,
+    /// Whether this is a packet, and not a turn.
+    packet: bool,
 }
 
 struct Flow<T> {
     items: VecDeque<Item<T>>,
+    /// Of its packets.
+    count: usize,
     bytes: usize,
     deficit: usize,
     /// When the queue has been too long for long enough.
@@ -41,6 +48,7 @@ struct Flow<T> {
 struct Group<T> {
     flows: HashMap<u64, Flow<T>>,
     turns: VecDeque<u64>,
+    /// Of its packets.
     count: usize,
     bytes: usize,
     deficit: i64,
@@ -56,6 +64,8 @@ pub(crate) struct FairQueue<T> {
     quantum: usize,
     count: usize,
     bytes: usize,
+    /// Of its packets and turns.
+    waiting: usize,
 }
 
 impl<T> FairQueue<T> {
@@ -70,6 +80,7 @@ impl<T> FairQueue<T> {
             quantum,
             count: 0,
             bytes: 0,
+            waiting: 0,
         }
     }
 
@@ -107,7 +118,7 @@ impl<T> FairQueue<T> {
             return Err(value);
         }
         if let Some(flow) = self.groups.get(&class.host).and_then(|g| g.flows.get(&class.flow))
-            && (flow.items.len() >= (self.max_items - 1).max(1) || flow.bytes + bytes > self.flow_bytes())
+            && (flow.count >= (self.max_items - 1).max(1) || flow.bytes + bytes > self.flow_bytes())
         {
             return Err(value);
         }
@@ -120,8 +131,25 @@ impl<T> FairQueue<T> {
                 return Err(value);
             }
             let flow = *group.turns.iter().max_by_key(|f| group.flows[*f].bytes).expect("it has packets");
-            dropped.push(self.take(victim, flow).value);
+            let first = group.flows[&flow].items.iter().position(|i| i.packet).expect("it has packets");
+            dropped.push(self.take(victim, flow, first).value);
         }
+        self.add(class, Item { value, bytes, weight: class.weight, at: now, packet: true });
+        Ok(())
+    }
+
+    /// Adds a turn to send up to `bytes`.
+    pub fn push_turn(&mut self, class: Class, bytes: usize, value: T, now: Instant) {
+        self.add(class, Item { value, bytes, weight: class.weight, at: now, packet: false });
+    }
+
+    /// Whether nobody waits.
+    pub fn is_idle(&self) -> bool {
+        self.waiting == 0
+    }
+
+    fn add(&mut self, class: Class, item: Item<T>) {
+        self.waiting += 1;
         let quantum = self.quantum;
         let group = self.groups.entry(class.host).or_insert_with(|| {
             self.turns.push_back(class.host);
@@ -138,27 +166,33 @@ impl<T> FairQueue<T> {
         let flow = group.flows.entry(class.flow).or_insert_with(|| {
             group.turns.push_back(class.flow);
             let items = self.spare_queues.pop().unwrap_or_default();
-            Flow { items, bytes: 0, deficit: 0, drop_from: None, dropping: None }
+            Flow { items, count: 0, bytes: 0, deficit: 0, drop_from: None, dropping: None }
         });
-        flow.items.push_back(Item { value, bytes, weight: class.weight, at: now });
-        flow.bytes += bytes;
-        group.bytes += bytes;
-        group.count += 1;
-        self.bytes += bytes;
-        self.count += 1;
-        Ok(())
+        if item.packet {
+            flow.bytes += item.bytes;
+            flow.count += 1;
+            group.bytes += item.bytes;
+            group.count += 1;
+            self.bytes += item.bytes;
+            self.count += 1;
+        }
+        flow.items.push_back(item);
     }
 
-    /// Removes the first packet of a flow, and what is empty then.
-    fn take(&mut self, host: u64, key: u64) -> Item<T> {
+    /// Removes something from a flow, and what is empty then.
+    fn take(&mut self, host: u64, key: u64, at: usize) -> Item<T> {
         let group = self.groups.get_mut(&host).expect("the caller has found it");
         let flow = group.flows.get_mut(&key).expect("the caller has found it");
-        let item = flow.items.pop_front().expect("flows are not empty");
-        flow.bytes -= item.bytes;
-        group.bytes -= item.bytes;
-        group.count -= 1;
-        self.bytes -= item.bytes;
-        self.count -= 1;
+        let item = flow.items.remove(at).expect("the caller has found it");
+        self.waiting -= 1;
+        if item.packet {
+            flow.bytes -= item.bytes;
+            flow.count -= 1;
+            group.bytes -= item.bytes;
+            group.count -= 1;
+            self.bytes -= item.bytes;
+            self.count -= 1;
+        }
         if flow.items.is_empty() {
             let flow = group.flows.remove(&key).expect("it was just there");
             remove(&mut group.turns, key);
@@ -166,18 +200,30 @@ impl<T> FairQueue<T> {
                 self.spare_queues.push(flow.items);
             }
         }
-        if group.count == 0 {
-            let group = self.groups.remove(&host).expect("it was just there");
-            remove(&mut self.turns, host);
-            if self.spare_groups.len() < SPARES && group.flows.capacity() <= 32 {
-                self.spare_groups.push(group);
-            }
+        // Whoever had a turn may want another one, and has to wait for that. So the
+        // group goes away only when it would be its turn.
+        if group.turns.is_empty() && item.packet {
+            self.remove_group(host);
         }
         item
     }
 
+    fn remove_group(&mut self, host: u64) {
+        let group = self.groups.remove(&host).expect("the caller has found it");
+        remove(&mut self.turns, host);
+        if self.spare_groups.len() < SPARES && group.flows.capacity() <= 32 {
+            self.spare_groups.push(group);
+        }
+    }
+
     /// The next packet. Those that waited for too long are added to `dropped`.
     pub fn pop(&mut self, now: Instant, dropped: &mut Vec<T>) -> Option<T> {
+        if self.waiting == 0 {
+            while let Some(&host) = self.turns.front() {
+                self.remove_group(host);
+            }
+            return None;
+        }
         loop {
             let host = *self.turns.front()?;
             let alone = self.turns.len() == 1;
@@ -190,6 +236,10 @@ impl<T> FairQueue<T> {
                     self.turns.rotate_left(1);
                     continue;
                 }
+            }
+            if group.turns.is_empty() {
+                self.remove_group(host);
+                continue;
             }
             let item = self.pop_from(host, now, dropped);
             if let Some(group) = self.groups.get_mut(&host) {
@@ -222,7 +272,7 @@ impl<T> FairQueue<T> {
                     continue;
                 }
             }
-            if !(congested && now.saturating_duration_since(first.at) > TARGET) {
+            if !(congested && first.packet && now.saturating_duration_since(first.at) > TARGET) {
                 (flow.drop_from, flow.dropping) = (None, None);
             } else {
                 let from = *flow.drop_from.get_or_insert(now + INTERVAL);
@@ -233,11 +283,11 @@ impl<T> FairQueue<T> {
                 };
                 if let Some(count) = count {
                     flow.dropping = Some((now + INTERVAL.div_f64(f64::from(count).sqrt()), count));
-                    dropped.push(self.take(host, key).value);
+                    dropped.push(self.take(host, key, 0).value);
                     continue;
                 }
             }
-            let item = self.take(host, key);
+            let item = self.take(host, key, 0);
             if let Some(group) = self.groups.get_mut(&host)
                 && let Some(flow) = group.flows.get_mut(&key)
             {
@@ -313,6 +363,38 @@ mod tests {
             q.push(class(i, 1), 100, i, now, &mut dropped).unwrap();
         }
         assert_eq!((q.len(), dropped), (10, vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn turns_get_their_share_but_take_no_room() {
+        let now = Instant::now();
+        let mut q = FairQueue::new(100, 1_000_000, 1500);
+        let mut dropped = Vec::new();
+        q.push_turn(class(1, 1), 6000, 1, now);
+        assert_eq!((q.len(), q.bytes(), q.is_idle()), (0, 0, false));
+        let mut bytes = [0; 4];
+        for _ in 0..1000 {
+            while q.push(class(2, 1), 1500, 2, now, &mut dropped).is_ok() {}
+            match q.pop(now, &mut dropped).unwrap() {
+                1 => {
+                    bytes[1] += 6000;
+                    q.push_turn(class(1, 1), 6000, 1, now);
+                }
+                _ => bytes[2] += 1500,
+            }
+        }
+        let ratio = f64::from(bytes[1]) / f64::from(bytes[2]);
+        assert!((0.9..1.1).contains(&ratio), "{bytes:?}");
+        // To make room, only packets are dropped.
+        q.push_turn(class(2, 1), 1500, 1, now);
+        for i in 0..200 {
+            let _ = q.push(class(3, 1), 100, 3, now + Duration::from_secs(i), &mut dropped);
+        }
+        assert!(!dropped.is_empty() && dropped.iter().all(|v| *v != 1));
+        while let Some(v) = q.pop(now, &mut dropped) {
+            bytes[v as usize] += 1;
+        }
+        assert!(q.is_idle() && q.groups.is_empty() && q.len() == 0);
     }
 
     #[test]

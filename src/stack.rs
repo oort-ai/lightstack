@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::fragment::Fragments;
 use crate::icmp::Ping;
 use crate::memory::HEADROOM;
-use crate::output::OutPacket;
+use crate::output::{Next, OutPacket};
 use crate::shared::Shared;
 use crate::stats::Stats;
 use crate::tcp::{CONNECTION_CHARGE, Conn, FlowKey, Reject, Tcp, TcpState, Verdict, event};
@@ -168,6 +168,8 @@ pub struct Stack {
     pub(crate) sh: Shared,
     pub(crate) conns: Slab<Conn>,
     flows: HashMap<FlowKey, Key>,
+    /// The connection of the last segment. The next one is often for the same.
+    recent: Option<Key>,
     timers: Timers,
     expired: Vec<u32>,
     pending: usize,
@@ -211,6 +213,7 @@ impl Stack {
             sh,
             conns: Slab::new(),
             flows: HashMap::new(),
+            recent: None,
             timers: Timers::default(),
             expired: Vec::new(),
             pending: 0,
@@ -326,6 +329,9 @@ impl Stack {
 
     /// The next packet for the device, if there is one. It need not be polled while the
     /// device has no room: the stack keeps a limited number of packets.
+    ///
+    /// Connections put their data into packets only here, so this can change the
+    /// [`next_deadline`](Self::next_deadline).
     pub fn poll_transmit(&mut self, now: Instant) -> Option<OutPacket> {
         self.tick(now);
         let packet = self.next_packet();
@@ -348,13 +354,25 @@ impl Stack {
     }
 
     fn next_packet(&mut self) -> Option<OutPacket> {
-        let packet = self.sh.out.pop(self.sh.now);
-        self.sh.free_dropped();
-        if let Some(packet) = &packet {
-            self.sh.stats.packets_out += 1;
-            self.sh.mem.forget(packet.buf.len());
+        loop {
+            let next = self.sh.out.pop(self.sh.now);
+            self.sh.free_dropped();
+            match next? {
+                Next::Packet(packet) => {
+                    self.sh.stats.packets_out += 1;
+                    self.sh.mem.forget(packet.buf.len());
+                    return Some(packet);
+                }
+                Next::Turn(key, bytes) => {
+                    let Some(c) = self.conns.get_mut(key) else { continue };
+                    c.listed.turn = false;
+                    self.sh.out.begin_turn(bytes);
+                    c.take_turn(&mut self.sh);
+                    self.sh.out.end_turn();
+                    self.settle(key);
+                }
+            }
         }
-        packet
     }
 
     /// Takes back the memory of a packet that is no longer needed, to use it again.
@@ -576,7 +594,10 @@ impl Stack {
         let rst = seg.flags.has(TcpFlags::RST);
         self.sh.stats.resets_received += u64::from(rst);
         let only_syn = seg.flags.has(TcpFlags::SYN) && !rst && !seg.flags.has(TcpFlags::ACK | TcpFlags::FIN);
-        if let Some(&key) = self.flows.get(&flow) {
+        let recent =
+            self.recent.filter(|&key| self.conns.get(key).is_some_and(|c| c.key == flow && c.listed.flow));
+        if let Some(key) = recent.or_else(|| self.flows.get(&flow).copied()) {
+            self.recent = Some(key);
             let c = self.conns.get_mut(key).expect("a flow has a connection");
             if !only_syn || !c.yields_to(&seg) {
                 let verdict = c.segment(&mut self.sh, &seg);
@@ -696,10 +717,15 @@ impl Stack {
             c.events = 0;
         }
         let events = c.events != 0 && !std::mem::replace(&mut c.listed.events, c.events != 0);
+        let turn = c.turn.filter(|_| !std::mem::replace(&mut c.listed.turn, c.turn.is_some()));
+        let turn = turn.map(|bytes| (c.key, bytes));
         let output = c.output_waiting && !std::mem::replace(&mut c.listed.output, c.output_waiting);
         let memory = c.memory_waiting && !std::mem::replace(&mut c.listed.memory, c.memory_waiting);
         if events {
             self.events.push(key, &self.conns);
+        }
+        if let Some((flow, bytes)) = turn {
+            self.sh.out.push_turn(key, flow.local, flow.remote, bytes, self.sh.now);
         }
         if output {
             self.output_waiters.push(key, &self.conns);
@@ -712,6 +738,10 @@ impl Stack {
     /// Lets connections go on that had to wait for room or memory. Every method that
     /// could have freed some ends with this.
     pub(crate) fn wake(&mut self) {
+        self.update_cache_deadline();
+        if self.output_waiters.0.is_empty() && self.memory_waiters.0.is_empty() {
+            return;
+        }
         let config = &self.sh.config;
         let largest = config.mtu.max(config.gso_max_size);
         // A little later than possible, so that each can send more than one packet.

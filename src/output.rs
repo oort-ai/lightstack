@@ -1,13 +1,17 @@
-//! Packets that wait for the device.
+//! Packets that wait for the device, and connections that wait to make some.
+//!
+//! Data is not put into packets before the device takes them. So it waits in one place
+//! only, the packets are still in the caches, and what they say is up to date.
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::{Deref, DerefMut};
 use std::time::Instant;
 
 use crate::config::{Config, Scheduler};
 use crate::fair_queue::{Class, FairQueue};
+use crate::util::Key;
 use crate::wire::{ICMP, ICMPV6, IPV6_FRAGMENT, IpPacket, TCP, TcpFlags, UDP, be16};
 
 /// A packet for the device. It dereferences to the bytes of the IP packet.
@@ -78,15 +82,41 @@ impl fmt::Debug for OutPacket {
     }
 }
 
+/// How many bytes a connection sends in its turn, if it is not alone. That is at least
+/// one packet.
+const TURN: usize = 16 << 10;
+
+/// What comes out of the queue.
+pub(crate) enum Next {
+    Packet(OutPacket),
+    /// It can send this many bytes now.
+    Turn(Key, usize),
+}
+
 enum Queue {
-    Fifo { packets: VecDeque<OutPacket>, bytes: usize },
-    Fair(FairQueue<OutPacket>),
+    Fifo { items: VecDeque<Next>, count: usize, bytes: usize },
+    Fair(FairQueue<Next>),
+}
+
+impl Next {
+    fn packet(self) -> Option<OutPacket> {
+        match self {
+            Next::Packet(packet) => Some(packet),
+            Next::Turn(..) => None,
+        }
+    }
 }
 
 pub(crate) struct Output {
     queue: Queue,
     max_packets: usize,
     max_bytes: usize,
+    /// The largest packet.
+    largest: usize,
+    /// What a connection has made in its turn. This goes first.
+    made: VecDeque<OutPacket>,
+    /// How much it can still send, while it is its turn.
+    turn: Option<usize>,
     /// Packets that were dropped to make room, or since they waited for too long.
     pub dropped: Vec<OutPacket>,
 }
@@ -94,32 +124,43 @@ pub(crate) struct Output {
 impl Output {
     pub fn new(config: &Config) -> Self {
         let (max_packets, max_bytes) = (config.queue_packets, config.output_bytes());
+        let quantum = config.mtu.max(1514);
         let queue = match config.scheduler {
-            Scheduler::Fifo => Queue::Fifo { packets: VecDeque::new(), bytes: 0 },
-            Scheduler::Fair => Queue::Fair(FairQueue::new(max_packets, max_bytes, config.mtu.max(1514))),
+            Scheduler::Fifo => Queue::Fifo { items: VecDeque::new(), count: 0, bytes: 0 },
+            Scheduler::Fair => Queue::Fair(FairQueue::new(max_packets, max_bytes, quantum)),
         };
-        Output { queue, max_packets, max_bytes, dropped: Vec::new() }
+        Output {
+            queue,
+            max_packets,
+            max_bytes,
+            largest: quantum.max(config.gso_max_size),
+            made: VecDeque::new(),
+            turn: None,
+            dropped: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
         match &self.queue {
-            Queue::Fifo { packets, .. } => packets.len(),
-            Queue::Fair(q) => q.len(),
+            Queue::Fifo { count, .. } => *count + self.made.len(),
+            Queue::Fair(q) => q.len() + self.made.len(),
         }
     }
 
     pub fn bytes(&self) -> usize {
-        match &self.queue {
+        let queued = match &self.queue {
             Queue::Fifo { bytes, .. } => *bytes,
             Queue::Fair(q) => q.bytes(),
-        }
+        };
+        queued + self.made.iter().map(|packet| packet.len()).sum::<usize>()
     }
 
     pub fn has_capacity(&self, len: usize) -> bool {
+        if self.turn.is_some() {
+            return true;
+        }
         match &self.queue {
-            Queue::Fifo { packets, bytes } => {
-                packets.len() < self.max_packets && bytes + len <= self.max_bytes
-            }
+            Queue::Fifo { count, bytes, .. } => *count < self.max_packets && bytes + len <= self.max_bytes,
             Queue::Fair(q) => q.has_capacity(len),
         }
     }
@@ -136,34 +177,105 @@ impl Output {
 
     pub fn push(&mut self, packet: OutPacket, now: Instant) -> Result<(), OutPacket> {
         let len = packet.len();
+        if self.turn.is_some() {
+            self.made.push_back(packet);
+            return Ok(());
+        }
         match &mut self.queue {
-            Queue::Fifo { packets, bytes } => {
-                if packets.len() >= self.max_packets || *bytes + len > self.max_bytes {
+            Queue::Fifo { items, count, bytes } => {
+                if *count >= self.max_packets || *bytes + len > self.max_bytes {
                     return Err(packet);
                 }
                 *bytes += len;
-                packets.push_back(packet);
+                *count += 1;
+                items.push_back(Next::Packet(packet));
                 Ok(())
             }
-            Queue::Fair(q) => q.push(classify(&packet), len, packet, now, &mut self.dropped),
+            Queue::Fair(q) => {
+                let mut dropped = Vec::new();
+                let result = q.push(classify(&packet), len, Next::Packet(packet), now, &mut dropped);
+                self.dropped.extend(dropped.into_iter().filter_map(Next::packet));
+                result.map_err(|next| next.packet().expect("it is what was pushed"))
+            }
         }
     }
 
-    pub fn pop(&mut self, now: Instant) -> Option<OutPacket> {
-        match &mut self.queue {
-            Queue::Fifo { packets, bytes } => {
-                let packet = packets.pop_front()?;
-                *bytes -= packet.len();
-                Some(packet)
+    /// How much the connection that is looked at can send now. If nobody waits, this
+    /// need not wait for its turn.
+    pub fn allowance(&self) -> usize {
+        match self.turn {
+            Some(left) => left,
+            None if self.is_idle() => self.burst(),
+            None => 0,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.made.is_empty()
+            && match &self.queue {
+                Queue::Fifo { items, .. } => items.is_empty(),
+                Queue::Fair(q) => q.is_idle(),
             }
-            Queue::Fair(q) => q.pop(now, &mut self.dropped),
+    }
+
+    /// The most to send at once. With many, nobody should have to wait for long.
+    fn burst(&self) -> usize {
+        match &self.queue {
+            Queue::Fair(q) if !q.is_idle() => self.largest,
+            _ => TURN.max(self.largest),
+        }
+    }
+
+    /// Lets a connection wait for its turn, in which it has up to `bytes` to send.
+    pub fn push_turn(&mut self, key: Key, local: SocketAddr, remote: SocketAddr, bytes: usize, now: Instant) {
+        let bytes = bytes.min(self.burst());
+        let turn = Next::Turn(key, bytes);
+        match &mut self.queue {
+            Queue::Fifo { items, .. } => items.push_back(turn),
+            Queue::Fair(q) => {
+                let mut ports = [0; 4];
+                ports[..2].copy_from_slice(&local.port().to_be_bytes());
+                ports[2..].copy_from_slice(&remote.port().to_be_bytes());
+                q.push_turn(class(local.ip(), remote.ip(), TCP, &ports, 1), bytes, turn, now);
+            }
+        }
+    }
+
+    /// Whatever is sent until [`end_turn`](Self::end_turn) comes next.
+    pub fn begin_turn(&mut self, bytes: usize) {
+        self.turn = Some(bytes);
+    }
+
+    pub fn end_turn(&mut self) {
+        self.turn = None;
+    }
+
+    pub fn pop(&mut self, now: Instant) -> Option<Next> {
+        if let Some(packet) = self.made.pop_front() {
+            return Some(Next::Packet(packet));
+        }
+        match &mut self.queue {
+            Queue::Fifo { items, count, bytes } => {
+                let next = items.pop_front()?;
+                if let Next::Packet(packet) = &next {
+                    *bytes -= packet.len();
+                    *count -= 1;
+                }
+                Some(next)
+            }
+            Queue::Fair(q) => {
+                let mut dropped = Vec::new();
+                let next = q.pop(now, &mut dropped);
+                self.dropped.extend(dropped.into_iter().filter_map(Next::packet));
+                next
+            }
         }
     }
 }
 
 /// The host is where the packet goes, so that hosts behind the device cannot
-/// choose who they are. Packets that keep connections going get a larger share.
-fn classify(b: &[u8]) -> Class {
+/// choose who they are.
+fn class(src: IpAddr, dst: IpAddr, protocol: u8, ports: &[u8], weight: u8) -> Class {
     fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
         bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
     }
@@ -173,6 +285,13 @@ fn classify(b: &[u8]) -> Class {
             IpAddr::V6(a) => a.octets(),
         }
     }
+    let flow =
+        hash(octets(src).into_iter().chain(octets(dst)).chain([protocol]).chain(ports.iter().copied()));
+    Class { host: hash(octets(dst)), flow, weight }
+}
+
+/// Packets that keep connections going get a larger share.
+fn classify(b: &[u8]) -> Class {
     // The stack has built the packet, so there are no extension headers but its own.
     let (src, dst, protocol, transport, fragment): (IpAddr, IpAddr, u8, &[u8], bool) = if b[0] >> 4 == 4 {
         let address = |at: usize| Ipv4Addr::new(b[at], b[at + 1], b[at + 2], b[at + 3]).into();
@@ -181,9 +300,7 @@ fn classify(b: &[u8]) -> Class {
         let address = |at: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&b[at..at + 16]).unwrap()).into();
         (address(8), address(24), b[6], &b[40..], b[6] == IPV6_FRAGMENT)
     };
-    let ports = if !fragment && matches!(protocol, TCP | UDP) { &transport[..4] } else { &[] };
-    let flow =
-        hash(octets(src).into_iter().chain(octets(dst)).chain([protocol]).chain(ports.iter().copied()));
+    let ports: &[u8] = if !fragment && matches!(protocol, TCP | UDP) { &transport[..4] } else { &[] };
     let weight = match protocol {
         ICMP | ICMPV6 if !fragment => 2,
         TCP => {
@@ -193,7 +310,7 @@ fn classify(b: &[u8]) -> Class {
         }
         _ => 1,
     };
-    Class { host: hash(octets(dst)), flow, weight }
+    class(src, dst, protocol, ports, weight)
 }
 
 #[cfg(test)]

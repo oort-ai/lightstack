@@ -37,3 +37,7 @@ harness = false
 [[bench]]
 name = "smoltcp"
 harness = false
+
+[[bench]]
+name = "links"
+harness = false

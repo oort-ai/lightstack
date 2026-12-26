@@ -22,9 +22,11 @@ impl Conn {
         if n <= s.delivered_bytes {
             return;
         }
-        let mut description = s.describe();
-        description.range.end = s.seq.wrapping_add(n);
-        self.detector.on_delivered(&description, now);
+        if self.watched {
+            let mut description = s.describe();
+            description.range.end = s.seq.wrapping_add(n);
+            self.detector.on_delivered(&description, now);
+        }
         sample.bytes += u64::from(n - s.delivered_bytes);
         if sample.segment.is_none_or(|other| s.sent >= other.sent) {
             sample.segment = Some(*s);
@@ -54,6 +56,10 @@ impl Conn {
         if after(seq, self.snd_wl1) || seq == self.snd_wl1 && !before(ack, self.snd_wl2) {
             self.peer_window = window;
             (self.snd_wl1, self.snd_wl2) = (seq, ack);
+        }
+        if self.segments.is_empty() && !self.recovering && dsack.is_none() {
+            // Nothing was sent that this could be about. This side mostly receives.
+            return;
         }
 
         let mut sample = Sample::default();

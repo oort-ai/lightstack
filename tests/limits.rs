@@ -7,7 +7,7 @@ use lightstack::congestion::CongestionControl;
 use lightstack::wire::{IpPacket, TcpFlags as F, TcpSegment, checksum, transport_checksum};
 use lightstack::{Accept, Config, Endpoint, Error, Event, LossRecovery, Scheduler, Stack, TcpState};
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn stack(config: Config) -> (Stack, Instant) {
     let now = Instant::now();
@@ -192,6 +192,44 @@ fn a_full_queue_stops_the_connections_but_not_forever() {
             assert!(p.stack.stats().queued_packets <= 4);
         }
         assert_eq!(p.stack.stats().retransmissions, 0);
+    }
+}
+
+/// Data is not put into packets long before the device takes them.
+#[test]
+fn data_waits_in_the_connection() {
+    for scheduler in [Scheduler::Fifo, Scheduler::Fair] {
+        let config = Config { scheduler, ..Config::default() };
+        let (mut p, a) = Peer::connected(config, &mss_option(1000));
+        let (seq, ack) = (p.seq, p.ack);
+        p.remote.set_port(4001);
+        let b = p.handshake(&mss_option(1000));
+        p.write(a, &[1; 10_000]);
+        let queued = p.stack.stats().queued_packets;
+        assert!(queued > 0);
+        p.write(b, &[2; 10_000]);
+        assert_eq!(p.stack.stats().queued_packets, queued);
+        // So the packets acknowledge what has come in the meantime.
+        p.send_data(0, &[3; 500]);
+        let sent = p.recv();
+        let of = |data: u8| sent.iter().filter(move |s| s.data.first() == Some(&data));
+        assert_eq!((of(1).count(), of(2).count()), (10, 10));
+        assert!(of(2).all(|s| s.ack == p.seq.wrapping_add(500)));
+        assert_eq!(p.stack.poll_delay(p.now).map(|d| d > Duration::ZERO), Some(true));
+
+        // And what was aborted is not sent.
+        p.ack = p.ack.wrapping_add(10_000);
+        p.send_ack(p.ack, vec![]);
+        p.remote.set_port(4000);
+        (p.seq, p.ack) = (seq, ack.wrapping_add(10_000));
+        p.send_ack(p.ack, vec![]);
+        p.write(a, &[1; 5000]);
+        p.write(b, &[2; 5000]);
+        p.stack.tcp(p.now, b).unwrap().abort();
+        let sent = p.recv();
+        assert_eq!(sent.iter().filter(|s| s.data.first() == Some(&1)).count(), 5);
+        assert!(sent.iter().all(|s| s.data.first() != Some(&2)));
+        assert_eq!(sent.iter().filter(|s| s.has(F::RST)).count(), 1);
     }
 }
 

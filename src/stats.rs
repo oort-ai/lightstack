@@ -29,7 +29,8 @@ pub struct Stats {
     pub udp_sockets: usize,
     /// Datagrams that wait for the rest of their fragments.
     pub fragment_groups: usize,
-    /// Packets that wait for the device.
+    /// Packets that wait for the device. Connections can have more to send, so only
+    /// [`Stack::poll_transmit`](crate::Stack::poll_transmit) knows whether this is all.
     pub queued_packets: usize,
     /// Bytes that wait for the device.
     pub queued_bytes: usize,

@@ -128,3 +128,56 @@ fn the_device_is_shared_by_hosts() {
     let fifo = through_the_device(Scheduler::Fifo);
     assert!(jain(&fifo) < 0.9, "{fifo:?}");
 }
+
+/// Sends to two hosts with TCP, over nine connections to the first one and one to the
+/// second one, as fast as the device takes it.
+fn connections_through_the_device(scheduler: Scheduler, gso_max_size: usize) -> [f64; 2] {
+    let mut now = std::time::Instant::now();
+    let stack = |address: &str, config| {
+        let config = Config { addresses: vec![ip(address)], seed: Some(1), ..config };
+        lightstack::Stack::new(config, now).unwrap()
+    };
+    let mut server = stack("192.0.2.1", Config { scheduler, gso_max_size, ..Config::default() });
+    server.listen(80, lightstack::Accept::Immediate).unwrap();
+    let mut clients = ["10.0.0.1", "10.0.0.2"].map(|a| stack(a, Config::default()));
+    for i in 0..10 {
+        clients[i / 9].connect(now, None, addr("192.0.2.1:80")).unwrap();
+    }
+    let (mut bytes, mut buf) = ([0.0; 2], vec![0; 1 << 16]);
+    for round in 0..20_000 {
+        now += MS / 10;
+        for client in &mut clients {
+            client.poll_timers(now);
+            while let Some(packet) = client.poll_transmit(now) {
+                server.receive(now, &packet).unwrap();
+            }
+        }
+        server.poll_timers(now);
+        while server.poll_event().is_some() {}
+        for handle in server.tcp_handles().collect::<Vec<_>>() {
+            while server.tcp(now, handle).unwrap().send(&buf).is_ok() {}
+        }
+        let Some(packet) = server.poll_transmit(now) else { continue };
+        let host = usize::from(packet[19] == 2);
+        if round >= 2000 {
+            bytes[host] += packet.len() as f64;
+        }
+        clients[host].receive_verified(now, &packet).unwrap();
+        for handle in clients[host].tcp_handles().collect::<Vec<_>>() {
+            while let Ok(1..) = clients[host].tcp(now, handle).unwrap().recv(&mut buf) {}
+        }
+    }
+    assert_eq!(server.stats().retransmissions, 0);
+    bytes
+}
+
+#[test]
+fn connections_share_the_device_by_hosts() {
+    for gso_max_size in [0, 30_000] {
+        let fair = connections_through_the_device(Scheduler::Fair, gso_max_size);
+        assert!(jain(&fair) > 0.99, "{fair:?}");
+        // Without that, all connections get the same.
+        let fifo = connections_through_the_device(Scheduler::Fifo, gso_max_size);
+        assert!((7.0..11.0).contains(&(fifo[0] / fifo[1])), "{fifo:?}");
+    }
+}

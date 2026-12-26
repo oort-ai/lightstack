@@ -58,7 +58,8 @@ pub struct Config {
     pub max_pending_connections: usize,
     /// The most UDP sockets.
     pub max_udp_sockets: usize,
-    /// The most packets that wait for the device.
+    /// The most packets that wait for the device. Data of connections is not among them,
+    /// but for a few: it waits in the connection until the device takes it.
     pub queue_packets: usize,
     /// The most bytes of packets that wait for the device. By default, this
     /// depends on the other limits.

@@ -80,39 +80,75 @@ number has the cost of both sides. The same is measured with
 
 | | lightstack | smoltcp |
 |---|---:|---:|
-| TCP, MTU 1500 | 17.9 Gbit/s | **28.3 Gbit/s** |
-| TCP, MTU 15000 | 29.7 Gbit/s | **45.4 Gbit/s** |
-| TCP, MTU 15000, without checksums | 34.0 Gbit/s | **54.5 Gbit/s** |
-| TCP, MTU 1500, with GSO | 31.1 Gbit/s | **44.1 Gbit/s** |
-| Request and answer of 100 bytes | 1.27 µs | **0.73 µs** |
-| 100 bytes on one of 100 connections | **0.84 µs** | 7.8 µs |
-| 100 bytes on one of 8000 connections | **1.59 µs** | 696 µs |
-| Connections, opened and closed | 264 000 /s | **533 000 /s** |
-| Datagrams of 1400 bytes | 2.9 million/s | **3.6 million/s** |
+| TCP, MTU 1500 | 18.4 Gbit/s | **28.1 Gbit/s** |
+| TCP, MTU 15000 | 47.4 Gbit/s | 45.2 Gbit/s |
+| TCP, MTU 15000, without checksums | 57.6 Gbit/s | 56.0 Gbit/s |
+| TCP, MTU 1500, with GSO | 49.3 Gbit/s | 46.0 Gbit/s |
+| Request and answer of 100 bytes | 1.17 µs | **0.73 µs** |
+| 100 bytes on one of 100 connections | **0.75 µs** | 7.67 µs |
+| 100 bytes on one of 8000 connections | **1.54 µs** | 693 µs |
+| Connections, opened and closed | 302 000 /s | **504 000 /s** |
+| Datagrams of 1400 bytes | 2.9 million/s | **3.5 million/s** |
 
 Higher is better, except for times. These are medians of three runs on a virtual machine
-in the cloud (Intel Xeon, 2.1 GHz). Other machines have other numbers.
+in the cloud (Intel Xeon, 2.1 GHz), which differ by up to 10 %. Other machines have other
+numbers.
 
-**smoltcp is faster with few connections**, by 1.4 to 1.7 times for TCP data. It writes a
-packet only when the device takes it, while lightstack queues packets, keeps a record of
-each segment in flight, and accounts for all memory. **lightstack is faster with many
-connections**: smoltcp looks at each of its sockets every time it is polled, and
-lightstack only at those that have something to do.
+- **Large packets**, or GSO: both are about as fast. Most of the time goes into copies.
+- **Small packets on few connections: smoltcp is faster**, by 1.2 to 1.7 times. For each
+  packet, lightstack keeps a record of what is in flight, accounts for memory, and looks
+  up the connection.
+- **Many connections: lightstack is faster.** smoltcp looks at each of its sockets every
+  time it is polled, and lightstack only at those that have something to do.
 
 What to know about the comparison:
 
-- Both use CUBIC, buffers of up to 1 MiB, delayed acknowledgements, a queue of 16
-  packets, and checksums that are computed, but not verified for TCP and UDP. With the
-  default queue of 1024 packets, lightstack is up to a quarter slower, since fewer packets stay
-  in the caches. With a queue of a single packet, smoltcp is faster for large packets and
-  slower for small ones.
+- Both use CUBIC, buffers of up to 1 MiB, delayed acknowledgements, and checksums that are
+  computed, but not verified for TCP and UDP.
+- The device for smoltcp takes up to 16 packets at once. With a single one, smoltcp was
+  faster for large packets and slower for small ones.
 - smoltcp has buffers of a fixed size: 1 MiB for bulk data, but 4 KiB with 100 and 8000
   connections. Those of lightstack grow when they are needed.
 - smoltcp opens and closes the same two sockets again and again, and lightstack makes new
   connections. smoltcp has a UDP socket, and lightstack forwards datagrams without one.
-- There are no losses here. How the two recover from them is not compared, and neither are
-  BBR and RACK-TLP, which smoltcp does not have. With these, lightstack moves 15.6 Gbit/s
-  at an MTU of 1500.
+
+### What smoltcp does not have
+
+What these cost, measured in the same way:
+
+| | MTU 1500 | MTU 15000 |
+|---|---:|---:|
+| CUBIC, as above | 18.4 Gbit/s | 47.4 Gbit/s |
+| BBR | 17.8 Gbit/s | 46.2 Gbit/s |
+| RACK-TLP | 17.7 Gbit/s | 45.8 Gbit/s |
+| BBR and RACK-TLP | 16.0 Gbit/s | 46.6 Gbit/s |
+| Fair scheduler | 14.6 Gbit/s | 40.5 Gbit/s |
+
+The stack can also refuse 768 000 connections per second for which the SYN-ACK was
+deferred.
+
+What they are good for shows on a link that loses packets. `cargo bench --bench links`
+simulates one with 100 Mbit/s and a round trip time of 50 ms, so this does not depend on
+the computer. This is the part of the link that one connection uses, by the share of data
+packets that get lost at random:
+
+| | no loss | 0.1 % | 1 % | 3 % |
+|---|---:|---:|---:|---:|
+| CUBIC | 96 % | 11 % | 3 % | 1 % |
+| CUBIC, RACK-TLP | 96 % | 10 % | 3 % | 1 % |
+| BBR | 93 % | 84 % | 71 % | 16 % |
+| BBR, RACK-TLP | 93 % | 86 % | 67 % | 18 % |
+
+CUBIC takes each loss for congestion. BBR tolerates some, but slows down too at 3 %.
+RACK-TLP does not help with that, but with short answers, where a loss at the end would
+otherwise wait for a timeout. This is the time for answers of 20 KB with 2 % of losses:
+
+| | average | 99 % take at most |
+|---|---:|---:|
+| CUBIC | 236 ms | 1246 ms |
+| CUBIC, RACK-TLP | 170 ms | 511 ms |
+| BBR | 131 ms | 1116 ms |
+| BBR, RACK-TLP | 73 ms | 421 ms |
 
 ## Tests
 

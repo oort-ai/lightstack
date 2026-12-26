@@ -7,6 +7,9 @@ use crate::shared::Shared;
 use crate::wire::tcp::{OptionWriter, after, before};
 use crate::wire::{SackBlock, TCP, TcpFlags, partial_checksum, put16, put32, transport_checksum};
 
+/// About how much of a packet is not data.
+const HEADERS: usize = 40;
+
 /// What goes into a packet.
 struct Content {
     seq: u32,
@@ -326,8 +329,10 @@ impl Conn {
             self.retransmissions += 1;
             sh.stats.retransmissions += 1;
         }
-        let description = s.describe();
-        self.detector.on_sent(&description, self.snd_nxt, false);
+        if self.watched {
+            let description = s.describe();
+            self.detector.on_sent(&description, self.snd_nxt, false);
+        }
         // The window need not be a multiple of the segment size.
         let unsent = u64::from(send_end.wrapping_sub(self.snd_nxt));
         if unsent > 0 && self.in_flight + unsent.min(self.mss() as u64) > window {
@@ -341,10 +346,18 @@ impl Conn {
         }
     }
 
-    /// Sends what the windows and the pace allow.
+    /// Sends as much as it can when the device takes more.
+    pub fn take_turn(&mut self, sh: &mut Shared) {
+        if self.turn.take().is_some() {
+            self.pump(sh);
+        }
+    }
+
+    /// Sends what the windows, the pace and the other connections allow.
     pub(super) fn pump(&mut self, sh: &mut Shared) {
         self.send_at = None;
         if self.output_waiting
+            || self.turn.is_some()
             || matches!(self.state, TcpState::Closed | TcpState::TimeWait | TcpState::Pending)
         {
             return;
@@ -357,6 +370,9 @@ impl Conn {
         }
         let now = sh.now;
         let mut budget = MAX_BURST_PACKETS;
+        // The first packet can always go, so that every turn is worth something.
+        let allowance = sh.out.allowance();
+        let mut used = 0;
         loop {
             if let Some(i) = self.next_repair() {
                 let s = &self.segments[i];
@@ -368,10 +384,16 @@ impl Conn {
                     self.send_at = Some(self.pace_at.map_or(now, |at| at.max(now)));
                     break;
                 }
+                let size = s.len as usize + HEADERS;
+                if allowance < used + size && (allowance == 0 || used > 0) {
+                    self.turn = Some(size.max(self.sendable()));
+                    break;
+                }
                 if !self.resend(sh, i) {
                     break;
                 }
                 budget -= 1;
+                used += size;
                 continue;
             }
             let Some((len, control)) = self.next_new(sh, budget) else { break };
@@ -379,6 +401,11 @@ impl Conn {
                 self.send_at = Some(self.pace_at.map_or(now, |at| at.max(now)));
                 break;
             }
+            if allowance < used + len + HEADERS && (allowance == 0 || used > 0) {
+                self.turn = Some(self.sendable().max(len + HEADERS));
+                break;
+            }
+            used += len + HEADERS;
             let mss = self.mss();
             if !self.send_new(sh, len, mss, control) {
                 break;
@@ -393,6 +420,16 @@ impl Conn {
         if budget < MAX_BURST_PACKETS && self.detect_loss(sh, Cause::Transmit, 0, false, None, false) {
             self.detector_at = Some(now);
         }
+    }
+
+    /// About how many bytes the windows allow now, with headers.
+    fn sendable(&self) -> usize {
+        let unsent = self.send_end().wrapping_sub(self.snd_nxt);
+        let right = self.snd_una.wrapping_add(self.peer_window);
+        let room = if before(self.snd_nxt, right) { right.wrapping_sub(self.snd_nxt) } else { 0 };
+        let window = self.controller.window().saturating_sub(self.in_flight);
+        let bytes = usize::try_from(window).unwrap_or(usize::MAX).min(unsent.min(room) as usize);
+        bytes + bytes.div_ceil(self.mss()) * HEADERS
     }
 
     /// How much of the data that was not sent yet can go into the next packet.
