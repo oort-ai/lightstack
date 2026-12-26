@@ -1,0 +1,24 @@
+[package]
+name = "lightstack"
+description = "A small sans-I/O userspace TCP/IP stack for TUN devices, transparent proxies and sandboxes"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+repository = "https://github.com/oort-ai/lightstack"
+readme = "README.md"
+keywords = ["tcp", "network", "tun", "proxy", "sans-io"]
+categories = ["network-programming"]
+
+[dependencies]
+
+[dev-dependencies]
+mio = { version = "1.2", features = ["net", "os-poll"] }
+
+# The simulated links in the tests move hundreds of megabytes.
+[profile.dev]
+opt-level = 1
+
+[[bench]]
+name = "stack"
+harness = false
