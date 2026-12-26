@@ -474,7 +474,8 @@ impl Conn {
     fn next_repair(&mut self) -> Option<usize> {
         let from = self.repair_from?;
         let start = self.segments.partition_point(|s| before(s.seq, from));
-        let next = (start..self.segments.len()).find(|&i| self.segments[i].is_lost() || self.segments[i].is_repair());
+        let next = (start..self.segments.len())
+            .find(|&i| self.segments[i].is_lost() || self.segments[i].is_repair());
         self.repair_from = next.map(|i| self.segments[i].seq);
         next
     }
